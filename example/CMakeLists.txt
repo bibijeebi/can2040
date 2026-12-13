@@ -31,3 +31,13 @@ pico_enable_stdio_usb(canexample 1)
 pico_enable_stdio_uart(canexample 0)
 
 pico_add_extra_outputs(canexample)
+
+# Bench test for bus-off handling
+add_executable(busofftest
+    busofftest.c
+    ../src/can2040.c
+)
+target_link_libraries(busofftest pico_stdlib)
+pico_enable_stdio_usb(busofftest 1)
+pico_enable_stdio_uart(busofftest 0)
+pico_add_extra_outputs(busofftest)

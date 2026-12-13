@@ -214,7 +214,7 @@ pio_tx_setup(struct can2040 *cd)
     sm->shiftctrl = (PIO_SM0_SHIFTCTRL_FJOIN_TX_BITS
                      | PIO_SM0_SHIFTCTRL_AUTOPULL_BITS);
     uint32_t pinctrl = 0;
-    if (cd->gpio_tx >= 0)
+    if (cd->gpio_tx >= 0 && !cd->stats.bus_off)
         pinctrl = (1 << PIO_SM0_PINCTRL_SET_COUNT_LSB
                    | 1 << PIO_SM0_PINCTRL_OUT_COUNT_LSB
                    | gpio_tx << PIO_SM0_PINCTRL_SET_BASE_LSB
@@ -286,6 +286,17 @@ pio_tx_reset(struct can2040 *cd)
     sm->shiftctrl = 0;
     sm->shiftctrl = (PIO_SM0_SHIFTCTRL_FJOIN_TX_BITS
                      | PIO_SM0_SHIFTCTRL_AUTOPULL_BITS);
+}
+
+// Halt PIO "tx" state machine and detach it from the tx pin (pin left recessive)
+static void
+pio_tx_mute(struct can2040 *cd)
+{
+    pio_hw_t *pio_hw = cd->pio_hw;
+    pio_tx_reset(cd);
+    pio_sm_hw_t *sm = &pio_hw->sm[SM_TX];
+    sm->instr = 0xe001; // set pins, 1
+    sm->pinctrl = 0;
 }
 
 // Queue a message for transmission on PIO "tx" state machine
@@ -752,11 +763,40 @@ enum {
     TS_IDLE = 0, TS_QUEUED = 1, TS_ACKING_RX = 2, TS_CONFIRM_TX = 3
 };
 
+// Transmit retry tracking (stored in cd->tx_retry)
+enum {
+    TR_NONE = 0, TR_ATTEMPTED = 1, TR_NOACK = 2
+};
+
+// Fault confinement limits (transmit error counter, per CAN spec)
+enum {
+    TEC_FAIL = 8, TEC_PASSIVE = 128, TEC_BUS_OFF = 256
+};
+
 // Calculate queue array position from a transmit index
 static uint32_t
 tx_qpos(struct can2040 *cd, uint32_t pos)
 {
     return pos % ARRAY_SIZE(cd->tx_queue);
+}
+
+// A transmit attempt failed without another node winning the bus
+static void
+tx_note_failure(struct can2040 *cd)
+{
+    uint32_t tec = cd->stats.tx_error_count;
+    if (cd->stats.bus_off || (cd->tx_retry == TR_NOACK && tec >= TEC_PASSIVE))
+        // A missing ack alone never takes an error passive node to bus off
+        return;
+    tec += TEC_FAIL;
+    cd->stats.tx_error_count = tec;
+    if (tec < TEC_BUS_OFF)
+        return;
+    // Enter bus off - no further influence on the bus until can2040_start()
+    cd->stats.bus_off = 1;
+    pio_tx_mute(cd);
+    struct can2040_msg msg = {};
+    cd->rx_cb(cd, CAN2040_NOTIFY_BUS_OFF, &msg);
 }
 
 // Queue the next message for transmission in the PIO
@@ -766,6 +806,13 @@ tx_schedule_transmit(struct can2040 *cd)
     if (cd->tx_state == TS_QUEUED && !pio_tx_did_fail(cd))
         // Already queued or actively transmitting
         return 0;
+    if (cd->tx_retry)
+        tx_note_failure(cd);
+    if (cd->stats.bus_off) {
+        // Drop all queued messages
+        writel(&cd->tx_pull_pos, readl(&cd->tx_push_pos));
+        cd->tx_retry = TR_NONE;
+    }
     uint32_t tx_pull_pos = cd->tx_pull_pos;
     if (readl(&cd->tx_push_pos) == tx_pull_pos) {
         // No new messages to transmit
@@ -778,6 +825,7 @@ tx_schedule_transmit(struct can2040 *cd)
         pio_signal_set_txpending(cd);
     }
     cd->tx_state = TS_QUEUED;
+    cd->tx_retry = TR_ATTEMPTED;
     cd->stats.tx_attempt++;
     struct can2040_transmit *qt = &cd->tx_queue[tx_qpos(cd, tx_pull_pos)];
     pio_tx_send(cd, qt->stuffed_data, qt->stuffed_words);
@@ -790,6 +838,18 @@ tx_inject_ack(struct can2040 *cd, uint32_t match_key)
 {
     cd->tx_state = TS_ACKING_RX;
     pio_tx_inject_ack(cd, match_key);
+}
+
+// A message header was parsed - check if another node holds the bus
+static void
+tx_note_header(struct can2040 *cd)
+{
+    if (cd->tx_state != TS_QUEUED)
+        return;
+    struct can2040_transmit *qt = &cd->tx_queue[tx_qpos(cd, cd->tx_pull_pos)];
+    if (qt->msg.id != cd->parse_msg.id)
+        // Lost arbitration (or not yet started) - not a transmit failure
+        cd->tx_retry = TR_NONE;
 }
 
 // Check if the current parsed message is feedback from current transmit
@@ -848,6 +908,9 @@ report_callback_tx_msg(struct can2040 *cd)
 {
     writel(&cd->tx_pull_pos, cd->tx_pull_pos + 1);
     cd->stats.tx_total++;
+    cd->tx_retry = TR_NONE;
+    if (cd->stats.tx_error_count)
+        cd->stats.tx_error_count--;
     cd->rx_cb(cd, CAN2040_NOTIFY_TX, &cd->parse_msg);
 }
 
@@ -979,8 +1042,12 @@ report_line_maytx(struct can2040 *cd)
 {
     // Line is idle - may be unexpected EOF, missed ack injection,
     // or missed "matched" signal.
-    if (cd->report_state != RS_IDLE)
+    if (cd->report_state != RS_IDLE) {
+        if (cd->report_state == RS_NEED_TX_ACK)
+            // Line went idle after our crc - nobody acked our transmit
+            cd->tx_retry = TR_NOACK;
         report_handle_eof(cd);
+    }
     uint32_t check_txpending = tx_schedule_transmit(cd);
     pio_irq_set(cd, check_txpending);
 }
@@ -1132,6 +1199,7 @@ data_state_go_data(struct can2040 *cd, uint32_t id, uint32_t data)
         id |= CAN2040_ID_RTR;
     }
     cd->parse_msg.id = id;
+    tx_note_header(cd);
     if (dlc)
         data_state_go_next(cd, MS_DATA0, dlc >= 4 ? 32 : dlc * 8);
     else
@@ -1216,6 +1284,9 @@ static void
 data_state_update_ack(struct can2040 *cd, uint32_t data)
 {
     if (data != 0x01) {
+        if (data == 0x03 && cd->tx_state == TS_CONFIRM_TX)
+            // Nobody acked our transmit
+            cd->tx_retry = TR_NOACK;
         // Undo unstuf_clear_state() for correct SOF detection in
         // data_state_line_passive()
         unstuf_restore_state(&cd->unstuf, (cd->parse_crc_bits << 2) | data);
@@ -1353,7 +1424,8 @@ can2040_check_transmit(struct can2040 *cd)
     uint32_t tx_pull_pos = readl(&cd->tx_pull_pos);
     uint32_t tx_push_pos = cd->tx_push_pos;
     uint32_t pending = tx_push_pos - tx_pull_pos;
-    return pending < ARRAY_SIZE(cd->tx_queue) && cd->gpio_tx >= 0;
+    return (pending < ARRAY_SIZE(cd->tx_queue) && cd->gpio_tx >= 0
+            && !cd->stats.bus_off);
 }
 
 // API function to transmit a message
@@ -1363,8 +1435,9 @@ can2040_transmit(struct can2040 *cd, struct can2040_msg *msg)
     uint32_t tx_pull_pos = readl(&cd->tx_pull_pos);
     uint32_t tx_push_pos = cd->tx_push_pos;
     uint32_t pending = tx_push_pos - tx_pull_pos;
-    if (pending >= ARRAY_SIZE(cd->tx_queue) || cd->gpio_tx < 0)
-        // Tx queue full
+    if (pending >= ARRAY_SIZE(cd->tx_queue) || cd->gpio_tx < 0
+        || cd->stats.bus_off)
+        // Tx queue full (or transmit not available)
         return -1;
 
     // Copy msg into transmit queue
@@ -1459,6 +1532,13 @@ can2040_start(struct can2040 *cd, uint32_t sys_clock, uint32_t bitrate
         gpio_tx = -1;
     cd->gpio_rx = gpio_rx;
     cd->gpio_tx = gpio_tx;
+    if (cd->stats.bus_off) {
+        // Leaving bus off - drop any message queued during it
+        cd->tx_pull_pos = cd->tx_push_pos;
+        cd->tx_state = TS_IDLE;
+    }
+    cd->stats.tx_error_count = cd->stats.bus_off = 0;
+    cd->tx_retry = TR_NONE;
     data_state_clear_bits(cd);
     pio_setup(cd, sys_clock, bitrate);
     data_state_go_discard(cd);

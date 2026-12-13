@@ -58,15 +58,33 @@ CAN bus experts interested in implementation details.
 * Support for receiving "error frames" (they will halt an active
   transmission).  However, can2040 does not transmit "error frames".
 
-There are some known limitations with CAN bus error handling:
+CAN bus error handling is partially implemented:
 
 * The CAN bus specification defines three error handling states:
   "error active" (ie, normal state), "error passive", and "bus off".
-  Automatic transition between these states is not implemented.  The
-  can2040 code does not transmit "error frames".  The can2040 code
-  will not automatically enter a "bus off" state.  In this regard, the
-  can2040 code may be thought of as always being in the "error
-  passive" state.
+  The can2040 code does not transmit "error frames" and it never
+  enters the "error active" state - it always behaves as an "error
+  passive" node.
+
+* A transmit error counter is maintained (see `tx_error_count` in
+  `can2040_get_statistics()`).  It is increased by 8 on each failed
+  transmit attempt and decreased by 1 on each successful transmit.  A
+  transmit attempt that loses line arbitration is not a failure.  A
+  transmit that is not acknowledged stops increasing the counter once
+  it reaches 128 (so a node that is alone on the bus will retransmit
+  indefinitely, as the specification requires).
+
+* If the transmit error counter reaches 256 the code enters "bus
+  off".  The tx pin is detached from the PIO and left recessive, all
+  queued transmits are discarded, no acks are sent, and
+  `can2040_transmit()` fails.  Reception continues.  The callback is
+  invoked with `CAN2040_NOTIFY_BUS_OFF`.  The code does not leave "bus
+  off" on its own - call `can2040_stop()` followed by
+  `can2040_start()` (from outside the callback) to rejoin the bus.
+
+* A receive error counter is not implemented.  If a transmit attempt
+  loses arbitration and the winning frame is then corrupted before
+  its header completes, the attempt is counted as a failure.
 
 # Software utilization
 

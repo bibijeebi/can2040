@@ -128,7 +128,8 @@ The `cd` parameter of the callback contains the same pointer passed to
 `can2040_callback_config()`.
 
 The `notify` parameter of the callback contains one of
-`CAN2040_NOTIFY_RX`, `CAN2040_NOTIFY_TX`, `CAN2040_NOTIFY_ERROR`.
+`CAN2040_NOTIFY_RX`, `CAN2040_NOTIFY_TX`, `CAN2040_NOTIFY_ERROR`,
+`CAN2040_NOTIFY_BUS_OFF`.
 * A `CAN2040_NOTIFY_RX` event indicates a message has been
   successfully read. The message contents will be in the `msg`
   parameter.
@@ -139,6 +140,13 @@ The `notify` parameter of the callback contains one of
   buffers have overflowed and that some number of CAN bus messages may
   have been lost.  The `msg` parameter will point to an allocated but
   otherwise empty `struct can2040_msg` in this event.
+* A `CAN2040_NOTIFY_BUS_OFF` event indicates that too many transmit
+  attempts have failed and that the code has entered the "bus off"
+  state.  All queued transmits have been discarded and no further
+  transmits (nor acks) will be sent.  To rejoin the bus, call
+  `can2040_stop()` and then `can2040_start()` from normal (non-irq)
+  context - do not call them from the callback.  The `msg` parameter
+  will point to an empty `struct can2040_msg` in this event.
 
 The callback is invoked in IRQ context (it is called from
 `can2040_pio_irq_handler()`).  To keep irq latency low, it is
@@ -305,8 +313,13 @@ can2040_stats`.  It has the following fields:
   noise on the CAN bus, due to error frames generated from other nodes
   on the CAN bus, due to lack of transmit acknowledgments on the CAN
   bus, or due to some other error in read data.
+* `tx_error_count`: The current transmit error counter (increased by 8
+  on a failed transmit attempt, decreased by 1 on a successful
+  transmit).  The code enters "bus off" when it reaches 256.
+* `bus_off`: Set to 1 while in the "bus off" state.
 
-The above counters are only set to zero during the initial call to
+The `tx_error_count` and `bus_off` fields are reset by
+`can2040_start()`.  The other counters are only set to zero during the initial call to
 `can2040_setup()`.  One may call `can2040_get_statistics()`
 periodically and subtract each counter from the value found at the
 previous call to obtain the statistics over that discrete period.

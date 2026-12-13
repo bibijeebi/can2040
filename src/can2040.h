@@ -21,6 +21,7 @@ enum {
     CAN2040_NOTIFY_RX = 1<<20,
     CAN2040_NOTIFY_TX = 1<<21,
     CAN2040_NOTIFY_ERROR = 1<<23,
+    CAN2040_NOTIFY_BUS_OFF = 1<<24,
 };
 struct can2040;
 typedef void (*can2040_rx_cb)(struct can2040 *cd, uint32_t notify
@@ -30,6 +31,7 @@ struct can2040_stats {
     uint32_t rx_total, tx_total;
     uint32_t tx_attempt;
     uint32_t parse_error;
+    uint32_t tx_error_count, bus_off;
 };
 
 void can2040_setup(struct can2040 *cd, uint32_t pio_num);
@@ -78,7 +80,7 @@ struct can2040 {
     uint32_t report_state;
 
     // Transmits
-    uint32_t tx_state;
+    uint32_t tx_state, tx_retry;
     uint32_t tx_pull_pos, tx_push_pos;
     struct can2040_transmit tx_queue[4];
 };
